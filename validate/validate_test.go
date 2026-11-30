@@ -31,8 +31,14 @@ import (
 	"github.com/edgelesssys/go-sev-guest/kds"
 	test "github.com/edgelesssys/go-sev-guest/testing"
 	"github.com/edgelesssys/go-sev-guest/verify"
+	"github.com/edgelesssys/go-sev-guest/verify/testdata"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	cpb "github.com/edgelesssys/go-sev-guest/proto/check"
 	spb "github.com/edgelesssys/go-sev-guest/proto/sevsnp"
 )
 
@@ -612,6 +618,140 @@ func TestCheckMitigationVectors(t *testing.T) {
 				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 					t.Errorf("expected error substring %q, got error: %v", tc.wantErrSubstr, err)
 				}
+			}
+		})
+	}
+}
+
+// FuzzRawSnpAttestation mutates three inputs: a raw attestation report, a certificate table, and
+// a binary check.Policy. PolicyToOptions converts the policy, as tools/check does, and
+// RawSnpAttestation checks the report against the result. The policy in seed 1 fails the debug
+// check, and the policy in seed 2 matches the report.
+func FuzzRawSnpAttestation(f *testing.F) {
+	certTable := (&abi.CertTable{Entries: []abi.CertTableEntry{
+		{GUID: uuid.MustParse(abi.VcekGUID), RawCert: testdata.VcekBytes},
+	}}).Marshal()
+	report, err := abi.ReportToProto(testdata.AttestationBytes)
+	if err != nil {
+		f.Fatalf("ReportToProto(AttestationBytes) failed: %v", err)
+	}
+	minimal, err := proto.Marshal(&cpb.Policy{Policy: abi.SnpPolicyToBytes(abi.SnpPolicy{})})
+	if err != nil {
+		f.Fatalf("proto.Marshal(minimal policy) failed: %v", err)
+	}
+	matching, err := proto.Marshal(&cpb.Policy{
+		MinimumGuestSvn:  report.GetGuestSvn(),
+		Policy:           report.GetPolicy(),
+		FamilyId:         report.GetFamilyId(),
+		ImageId:          report.GetImageId(),
+		Vmpl:             wrapperspb.UInt32(report.GetVmpl()),
+		MinimumTcb:       report.GetCurrentTcb(),
+		MinimumLaunchTcb: report.GetLaunchTcb(),
+		ReportData:       report.GetReportData(),
+		Measurement:      report.GetMeasurement(),
+		HostData:         report.GetHostData(),
+		ReportId:         report.GetReportId(),
+		ReportIdMa:       report.GetReportIdMa(),
+		ChipId:           report.GetChipId(),
+	})
+	if err != nil {
+		f.Fatalf("proto.Marshal(matching policy) failed: %v", err)
+	}
+	f.Add(testdata.AttestationBytes, certTable, minimal)
+	f.Add(testdata.AttestationBytes, certTable, matching)
+
+	f.Fuzz(func(_ *testing.T, rawReport, rawCertTable, rawPolicy []byte) {
+		policy := new(cpb.Policy)
+		if err := proto.Unmarshal(rawPolicy, policy); err != nil {
+			return
+		}
+		opts, err := PolicyToOptions(policy)
+		if err != nil {
+			return
+		}
+		_ = RawSnpAttestation(rawReport, rawCertTable, opts)
+	})
+}
+
+func TestRawSnpAttestationRejectsWrongLengthOption(t *testing.T) {
+	certTable := (&abi.CertTable{Entries: []abi.CertTableEntry{
+		{GUID: uuid.MustParse(abi.VcekGUID), RawCert: testdata.VcekBytes},
+	}}).Marshal()
+	report, err := abi.ReportToProto(testdata.AttestationBytes)
+	if err != nil {
+		t.Fatalf("ReportToProto(AttestationBytes) failed: %v", err)
+	}
+	policy, err := abi.ParseSnpPolicy(report.GetPolicy())
+	if err != nil {
+		t.Fatalf("ParseSnpPolicy(%#x) failed: %v", report.GetPolicy(), err)
+	}
+	// The report's own policy passes, so only the length check fails.
+	tests := []struct {
+		name string
+		opts *Options
+		want *OptionLengthError
+	}{
+		{
+			name: "report_data",
+			opts: &Options{GuestPolicy: policy, ReportData: []byte{0}},
+			want: &OptionLengthError{Option: "ReportData", Got: 1, Want: abi.ReportDataSize},
+		},
+		{
+			name: "host_data",
+			opts: &Options{GuestPolicy: policy, HostData: []byte{0}},
+			want: &OptionLengthError{Option: "HostData", Got: 1, Want: abi.HostDataSize},
+		},
+		{
+			name: "family_id",
+			opts: &Options{GuestPolicy: policy, FamilyID: []byte{0}},
+			want: &OptionLengthError{Option: "FamilyID", Got: 1, Want: abi.FamilyIDSize},
+		},
+		{
+			name: "image_id",
+			opts: &Options{GuestPolicy: policy, ImageID: []byte{0}},
+			want: &OptionLengthError{Option: "ImageID", Got: 1, Want: abi.ImageIDSize},
+		},
+		{
+			name: "report_id",
+			opts: &Options{GuestPolicy: policy, ReportID: []byte{0}},
+			want: &OptionLengthError{Option: "ReportID", Got: 1, Want: abi.ReportIDSize},
+		},
+		{
+			name: "report_id_ma",
+			opts: &Options{GuestPolicy: policy, ReportIDMA: []byte{0}},
+			want: &OptionLengthError{Option: "ReportIDMA", Got: 1, Want: abi.ReportIDMASize},
+		},
+		{
+			name: "measurement",
+			opts: &Options{GuestPolicy: policy, Measurement: []byte{0}},
+			want: &OptionLengthError{Option: "Measurement", Got: 1, Want: abi.MeasurementSize},
+		},
+		{
+			name: "chip_id",
+			opts: &Options{GuestPolicy: policy, ChipID: []byte{0}},
+			want: &OptionLengthError{Option: "ChipID", Got: 1, Want: abi.ChipIDSize},
+		},
+		// Validation checks key hashes only when RequireIDBlock is true.
+		{
+			name: "trusted_id_key_hashes",
+			opts: &Options{GuestPolicy: policy, RequireIDBlock: true, TrustedIDKeyHashes: [][]byte{{0}}},
+			want: &OptionLengthError{Option: "TrustedIDKeyHashes", Got: 1, Want: abi.IDKeyDigestSize},
+		},
+		{
+			name: "trusted_author_key_hashes",
+			opts: &Options{GuestPolicy: policy, RequireIDBlock: true, TrustedAuthorKeyHashes: [][]byte{{0}}},
+			want: &OptionLengthError{Option: "TrustedAuthorKeyHashes", Got: 1, Want: abi.AuthorKeyDigestSize},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := RawSnpAttestation(testdata.AttestationBytes, certTable, tc.opts)
+			var got *OptionLengthError
+			if !errors.As(err, &got) {
+				t.Fatalf("RawSnpAttestation() = %v, want *OptionLengthError", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("RawSnpAttestation() returned unexpected OptionLengthError (-want +got):\n%s", diff)
 			}
 		})
 	}
