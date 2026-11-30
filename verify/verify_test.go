@@ -27,6 +27,7 @@ import (
 	_ "embed"
 	"encoding/asn1"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"math/big"
@@ -40,6 +41,7 @@ import (
 	"github.com/edgelesssys/go-sev-guest/abi"
 	sg "github.com/edgelesssys/go-sev-guest/client"
 	"github.com/edgelesssys/go-sev-guest/kds"
+	cpb "github.com/edgelesssys/go-sev-guest/proto/check"
 	spb "github.com/edgelesssys/go-sev-guest/proto/sevsnp"
 	test "github.com/edgelesssys/go-sev-guest/testing"
 	testclient "github.com/edgelesssys/go-sev-guest/testing/client"
@@ -47,6 +49,7 @@ import (
 	"github.com/edgelesssys/go-sev-guest/verify/trust"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/logger"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -618,6 +621,10 @@ func TestOpenGetExtendedReportVerifyClose(t *testing.T) {
 		for _, getReport := range reportGetters {
 			t.Run(tc.Name+"_"+getReport.name, func(t *testing.T) {
 				trust.ClearProductCertCache()
+				if !sg.UseDefaultSevGuest() && tc.EK == test.KeyChoiceVlek {
+					t.Skip()
+					return
+				}
 				if getReport.skipVlek && tc.EK == test.KeyChoiceVlek {
 					t.Skip()
 					return
@@ -1206,5 +1213,174 @@ func TestAttestationCertificateFetching(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func newTestAttestation(t *testing.T) (*spb.Attestation, map[string][]*trust.AMDRootCerts) {
+	t.Helper()
+	if !sg.UseDefaultSevGuest() {
+		t.Skip("requires test certificates")
+	}
+	signMu.Do(initSigner)
+	qp, roots, _, _ := testclient.GetSevQuoteProvider(test.TestCases(), &test.DeviceOptions{Signer: signer}, t)
+	attestation, err := sg.GetQuoteProto(qp, [64]byte{})
+	if err != nil {
+		t.Fatalf("Setup: GetQuoteProto() failed: %v", err)
+	}
+	return attestation, roots
+}
+
+func TestSnpAttestationNilGetterCompleteChain(t *testing.T) {
+	attestation, roots := newTestAttestation(t)
+	options := &Options{TrustedRoots: roots, Now: time.Now(), Product: attestation.Product}
+
+	if err := SnpAttestation(attestation, options); err != nil {
+		t.Errorf("SnpAttestation() = %v, want nil", err)
+	}
+}
+
+func TestSnpAttestationNilGetterMissingVcek(t *testing.T) {
+	attestation, roots := newTestAttestation(t)
+	attestation.CertificateChain.VcekCert = nil
+	options := &Options{TrustedRoots: roots, Now: time.Now(), Product: attestation.Product}
+
+	if err := SnpAttestation(attestation, options); !errors.Is(err, ErrNoGetter) {
+		t.Errorf("SnpAttestation() = %v, want %v", err, ErrNoGetter)
+	}
+}
+
+func TestGetAttestationFromReportNilGetter(t *testing.T) {
+	attestation, roots := newTestAttestation(t)
+	options := &Options{TrustedRoots: roots, Now: time.Now(), Product: attestation.Product}
+
+	if _, err := GetAttestationFromReport(attestation.Report, options); !errors.Is(err, ErrNoGetter) {
+		t.Errorf("GetAttestationFromReport() = _, %v, want _, %v", err, ErrNoGetter)
+	}
+}
+
+func TestSnpAttestationNilGetterUncachedCRL(t *testing.T) {
+	attestation, roots := newTestAttestation(t)
+	options := &Options{
+		TrustedRoots:     roots,
+		Now:              time.Now(),
+		Product:          attestation.Product,
+		CheckRevocations: true,
+	}
+
+	err := SnpAttestation(attestation, options)
+	var crlErr CRLUnavailableErr
+	if !errors.Is(err, ErrNoGetter) || errors.As(err, &crlErr) {
+		t.Errorf("SnpAttestation() = %v, want %v and not CRLUnavailableErr", err, ErrNoGetter)
+	}
+}
+
+func TestGetCrlAndCheckRootNilGetterCachedCRL(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Now()
+	der, err := x509.CreateRevocationList(crand.Reader, &x509.RevocationList{
+		SignatureAlgorithm: x509.SHA384WithRSAPSS,
+		Number:             big.NewInt(1),
+		ThisUpdate:         now.Add(-time.Hour),
+		NextUpdate:         now.Add(time.Hour),
+	}, signer.Ark, signer.Keys.Ark)
+	if err != nil {
+		t.Fatalf("Setup: CreateRevocationList() failed: %v", err)
+	}
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil {
+		t.Fatalf("Setup: ParseRevocationList() failed: %v", err)
+	}
+	root := trust.AMDRootCertsProduct(test.GetProductLine())
+	root.ProductCerts = &trust.ProductCerts{Ark: signer.Ark, Ask: signer.Ask}
+	root.CRL = crl
+
+	got, err := GetCrlAndCheckRoot(root, &Options{Now: now})
+	if err != nil || got != crl {
+		t.Errorf("GetCrlAndCheckRoot() = %v, %v, want the cached CRL and nil", got, err)
+	}
+}
+
+func TestGetCrlAndCheckRootNilGetterExpiredCRL(t *testing.T) {
+	now := time.Now()
+	root := trust.AMDRootCertsProduct(test.GetProductLine())
+	root.CRL = &x509.RevocationList{NextUpdate: now.Add(-time.Hour)}
+
+	if _, err := GetCrlAndCheckRoot(root, &Options{Now: now}); !errors.Is(err, ErrNoGetter) {
+		t.Errorf("GetCrlAndCheckRoot() = _, %v, want _, %v", err, ErrNoGetter)
+	}
+}
+
+func TestRootOfTrustToOptionsGetter(t *testing.T) {
+	opts, err := RootOfTrustToOptions(&cpb.RootOfTrust{})
+	if err != nil {
+		t.Fatalf("RootOfTrustToOptions() failed: %v", err)
+	}
+	if opts.Getter == nil {
+		t.Errorf("RootOfTrustToOptions().Getter = nil, want non-nil")
+	}
+}
+
+func TestRootOfTrustToOptionsDisallowNetwork(t *testing.T) {
+	opts, err := RootOfTrustToOptions(&cpb.RootOfTrust{DisallowNetwork: true})
+	if err != nil {
+		t.Fatalf("RootOfTrustToOptions() failed: %v", err)
+	}
+	if opts.Getter != nil {
+		t.Errorf("RootOfTrustToOptions(&RootOfTrust{DisallowNetwork: true}).Getter = %v, want nil", opts.Getter)
+	}
+}
+
+// FuzzSnpAttestation mutates an extended report: a raw attestation report followed by a
+// certificate table. ReportCertsToProto splits the input, and SnpAttestation checks the
+// certificate chain and the report signature. The report in both seeds is signed by AMD, so both
+// seeds pass and mutated inputs reach the reject paths.
+func FuzzSnpAttestation(f *testing.F) {
+	vcek, err := x509.ParseCertificate(testdata.VcekBytes)
+	if err != nil {
+		f.Fatalf("ParseCertificate(VcekBytes) failed: %v", err)
+	}
+	report, err := abi.ReportToProto(testdata.AttestationBytes)
+	if err != nil {
+		f.Fatalf("ReportToProto(AttestationBytes) failed: %v", err)
+	}
+	ask, ark, err := kds.ParseProductCertChain(trust.AskArkMilanVcekBytes)
+	if err != nil {
+		f.Fatalf("ParseProductCertChain(AskArkMilanVcekBytes) failed: %v", err)
+	}
+	// The seed with an empty certificate table makes SnpAttestation fetch the VCEK from KDS. The
+	// getter returns testdata.VcekBytes for that URL and a 404 error for every other URL.
+	// The report in both seeds is version 2, which has no CPUID family/model/stepping field.
+	// When the product is unknown, SnpAttestation defaults to Milan-B1 and requests the Milan URL.
+	getter := test.SimpleGetter(map[string][]byte{
+		kds.VCEKCertURL("Milan", report.GetChipId(), kds.DecomposeTCBVersionV0(report.GetReportedTcb())): testdata.VcekBytes,
+	})
+	// A fixed time inside the VCEK validity period keeps results the same after the VCEK expires.
+	now := vcek.NotBefore.Add(24 * time.Hour)
+	certTable := (&abi.CertTable{Entries: []abi.CertTableEntry{
+		{GUID: uuid.MustParse(abi.ArkGUID), RawCert: ark},
+		{GUID: uuid.MustParse(abi.AskGUID), RawCert: ask},
+		{GUID: uuid.MustParse(abi.VcekGUID), RawCert: testdata.VcekBytes},
+	}}).Marshal()
+	emptyTable := (&abi.CertTable{}).Marshal()
+	f.Add(append(append([]byte{}, testdata.AttestationBytes...), certTable...))
+	f.Add(append(append([]byte{}, testdata.AttestationBytes...), emptyTable...))
+
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		attestation, err := abi.ReportCertsToProto(data)
+		if err != nil {
+			return
+		}
+		// SnpAttestation sets options.Product when it is nil. A shared Options would carry one
+		// input's product into the next input, so each call gets a new Options.
+		_ = SnpAttestation(attestation, &Options{Getter: getter, Now: now})
+	})
+}
+
+func TestGetCrlAndCheckRootZeroNowExpiredCRL(t *testing.T) {
+	root := trust.AMDRootCertsProduct(test.GetProductLine())
+	root.CRL = &x509.RevocationList{NextUpdate: time.Now().Add(-time.Hour)}
+
+	if _, err := GetCrlAndCheckRoot(root, &Options{}); !errors.Is(err, ErrNoGetter) {
+		t.Errorf("GetCrlAndCheckRoot() = _, %v, want _, %v", err, ErrNoGetter)
 	}
 }
