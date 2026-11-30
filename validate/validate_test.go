@@ -25,21 +25,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edgelesssys/go-sev-guest/abi"
+	sg "github.com/edgelesssys/go-sev-guest/client"
+	labi "github.com/edgelesssys/go-sev-guest/client/linuxabi"
+	"github.com/edgelesssys/go-sev-guest/kds"
+	test "github.com/edgelesssys/go-sev-guest/testing"
+	"github.com/edgelesssys/go-sev-guest/verify"
+	"github.com/edgelesssys/go-sev-guest/verify/testdata"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-sev-guest/abi"
-	sg "github.com/google/go-sev-guest/client"
-	labi "github.com/google/go-sev-guest/client/linuxabi"
-	"github.com/google/go-sev-guest/kds"
-	test "github.com/google/go-sev-guest/testing"
-	"github.com/google/go-sev-guest/verify"
-	"github.com/google/go-sev-guest/verify/testdata"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	cpb "github.com/google/go-sev-guest/proto/check"
-	spb "github.com/google/go-sev-guest/proto/sevsnp"
+	cpb "github.com/edgelesssys/go-sev-guest/proto/check"
+	spb "github.com/edgelesssys/go-sev-guest/proto/sevsnp"
 )
 
 const (
