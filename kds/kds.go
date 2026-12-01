@@ -667,6 +667,9 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 		if err := asn1U8(exts[kdsSpl4], "Spl4", &spl4); err != nil {
 			return nil, err
 		}
+		if spl4 != 0 || spl5 != 0 || spl6 != 0 || spl7 != 0 {
+			return nil, fmt.Errorf("reserved TCB components must be zero")
+		}
 		result.TCBVersion = TCBVersionV0{
 			BlSpl:    blspl,
 			TeeSpl:   teespl,
@@ -685,7 +688,7 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 			return nil, err
 		}
 		if spl5 != 0 || spl6 != 0 || spl7 != 0 {
-			return nil, fmt.Errorf("reserved Turin TCB components must be zero")
+			return nil, fmt.Errorf("reserved TCB components must be zero")
 		}
 		result.TCBVersion = TCBVersionV1{
 			FmcSpl:   fmcspl,
@@ -697,10 +700,6 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 	}
 	if err := multierr.Combine(
 		check127("SnpSpl", snpspl),
-		check127("Spl7", spl7),
-		check127("Spl6", spl6),
-		check127("Spl5", spl5),
-		check127("Spl4", spl4),
 		check127("TeeSpl", teespl),
 		check127("BlSpl", blspl),
 		check127("FmcSpl", fmcspl),
